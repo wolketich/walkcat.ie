@@ -27,9 +27,13 @@ button.primary:disabled:hover{background:#1a65db}
 textarea{width:100%;height:510px;display:block;resize:vertical;padding:22px;border:0;outline:0;background:transparent;color:#202c39;font:15px/1.65 ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 textarea:focus-visible{outline:none}
 .preview{height:510px;overflow:auto;padding:22px;color:#202c39;font-size:15px;line-height:1.65;white-space:normal;overflow-wrap:anywhere;user-select:text}
-.preview .para{margin:0 0 1em;min-height:1.65em}
-.preview .para:last-child{margin-bottom:0}
-.preview b{font-weight:700}
+.preview > *{margin:0 0 1em}
+.preview > :last-child{margin-bottom:0}
+.preview :is(ul,ol){padding-inline-start:1.6em}
+.preview li > :is(ul,ol){margin-block:0}
+.preview :is(h1,h2,h3,h4,h5,h6){font-size:1.06em;line-height:1.4;letter-spacing:normal}
+.preview :is(h1,h2){font-size:1.25em}
+.preview a{color:#145ac3}
 .preview:empty:after{content:""}
 .status{min-width:0;font-size:13px;font-weight:600;color:#277647;white-space:nowrap}
 @media(max-width:850px){main{padding:22px 15px}header{flex-wrap:wrap;gap:17px}h1{font-size:21px}.panels{grid-template-columns:1fr}.panel textarea,.preview{height:290px}.toolbar{justify-content:flex-start}button{padding:10px 12px}}
@@ -52,120 +56,433 @@ textarea:focus-visible{outline:none}
 </div>
 </main>
 <script>
-(()=>{'use strict';
-const source=document.getElementById('source');
-const preview=document.getElementById('preview');
-const status=document.getElementById('status');
-const copyBtn=document.getElementById('copy');
-const copyHardBtn=document.getElementById('copyHard');
-const escapeHtml=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-const normalize=s=>s.replace(/\r\n?/g,'\n').replace(/\u00a0/g,' ').replace(/[\t ]+\n/g,'\n').replace(/\n{3,}/g,'\n\n').trim();
+(() => {
+  'use strict';
 
-function htmlToMarkdown(input){
-  const doc=new DOMParser().parseFromString(input,'text/html');
-  const block=new Set(['p','div','section','article','header','footer','aside','blockquote','h1','h2','h3','h4','h5','h6','li','tr']);
-  let result='';
-  function walk(node){
-    if(node.nodeType===3){result+=node.nodeValue||'';return}
-    if(node.nodeType!==1)return;
-    const tag=node.tagName.toLowerCase();
-    if(['script','style','noscript','svg','iframe','button'].includes(tag))return;
-    if(tag==='br'){result+='\n';return}
-    const weight=(node.getAttribute('style')||'').match(/font-weight\s*:\s*(bold|[6-9]00)/i);
-    const isBold=tag==='b'||tag==='strong'||Boolean(weight);
-    if(tag==='li'&&result&&!result.endsWith('\n'))result+='\n';
-    if(isBold)result+='**';
-    for(const child of node.childNodes)walk(child);
-    if(isBold)result+='**';
-    if(block.has(tag))result+='\n\n';
+  const source = document.getElementById('source');
+  const preview = document.getElementById('preview');
+  const status = document.getElementById('status');
+  const copyBtn = document.getElementById('copy');
+  const copyHardBtn = document.getElementById('copyHard');
+  const inlineSyntax = /\\([\\*_()[\]<>#+.!•-])|<\s*(\/?)\s*(b|strong|i|em)\s*>|\[|https?:\/\/|[*_]+/gi;
+  const htmlBlocks = new Set(['p', 'div', 'section', 'article', 'header', 'footer', 'aside', 'blockquote', 'li', 'tr']);
+  const ignoredHtml = new Set(['script', 'style', 'noscript', 'template', 'svg', 'iframe', 'button', 'head']);
+  let blocks = [];
+
+  function escapeHtml(text) {
+    return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
-  for(const child of doc.body.childNodes)walk(child);
-  return normalize(result);
-}
-function toSafeInline(s){
-  // The source may contain Markdown bold or literal <b> and <strong> tags.
-  let html=escapeHtml(s);
-  html=html.replace(/&lt;\s*(\/?)\s*(?:b|strong)\s*&gt;/gi,(_,closing)=>closing?'</b>':'<b>');
-  html=html.replace(/\*\*([^\n*]+(?:\*(?!\*)[^\n*]+)*)\*\*/g,'<b>$1</b>');
-  html=html.replace(/__([^\n_]+(?:_(?!_)[^\n_]+)*)__/g,'<b>$1</b>');
-  return html.replace(/\n/g,'<br>');
-}
-function parts(){
- const text=normalize(source.value);
- return text?text.split(/\n[ \t]*\n+/).map(toSafeInline):[];
-}
-function getPlainText(xs){
- const e=document.createElement('div');
- return xs.map(html=>{e.innerHTML=html.replace(/<br\s*\/?\s*>/gi,'\n');return e.textContent}).join('\n\n');
-}
-function sync(){
- const xs=parts();
- preview.innerHTML=xs.map(p=>'<div class="para">'+p+'</div>').join('');
- const empty=xs.length===0;
- copyBtn.disabled=empty;copyHardBtn.disabled=empty;
- status.textContent='';
-}
-source.addEventListener('input',sync);
-source.addEventListener('paste',event=>{
-  const cb=event.clipboardData;
-  if(!cb)return;
-  const html=cb.getData('text/html');
-  if(!html)return;
-  const plain=cb.getData('text/plain');
-  // Respect source Markdown when the clipboard already supplies it.
-  const parsed=/(<\s*(b|strong)\b|font-weight\s*:\s*(bold|[6-9]00))/i.test(html)
-    ?htmlToMarkdown(html)
-    : (plain||htmlToMarkdown(html));
-  if(!parsed)return;
-  event.preventDefault();
-  const start=source.selectionStart,end=source.selectionEnd;
-  source.setRangeText(parsed,start,end,'end');
-  sync();
-});
-async function copy(hard){
-  const xs=parts();if(!xs.length)return;
-  const plain=getPlainText(xs);
-  // Non-empty spacer nodes survive paste into editors that discard CSS margins.
-  const html=hard
-     ?'<div>'+xs.join('<br><span>&nbsp;</span><br>')+'</div>'
-     :'<div>'+xs.map(x=>'<div>'+x+'</div>').join('<div>&nbsp;</div>')+'</div>';
-  let success=false;
-  try{
-    if(navigator.clipboard && window.ClipboardItem){
-      await navigator.clipboard.write([new ClipboardItem({
-        'text/html':new Blob([html],{type:'text/html'}),
-        'text/plain':new Blob([plain],{type:'text/plain'})
-      })]);
-      success=true;
+
+  function safeHref(value) {
+    if (!/^(?:https?:\/\/|mailto:)/i.test(value) || /[\s\x00-\x1f\x7f]/.test(value)) return '';
+    try {
+      new URL(value);
+      return value;
+    } catch {
+      return '';
     }
-  }catch(_){/* Use legacy copy for local file contexts */}
-  if(!success){
-    const hidden=document.createElement('div');
-    hidden.setAttribute('contenteditable','true');
-    hidden.style.cssText='position:fixed;left:-99999px;top:0;width:1px;';
-    hidden.innerHTML=html;
-    document.body.appendChild(hidden);
-    const selection=window.getSelection();
-    const range=document.createRange();
-    range.selectNodeContents(hidden);
-    selection.removeAllRanges();selection.addRange(range);
-    const handler=e=>{
-      if(!e.clipboardData)return;
-      e.clipboardData.setData('text/html',html);
-      e.clipboardData.setData('text/plain',plain);
-      e.preventDefault();success=true;
-    };
-    document.addEventListener('copy',handler);
-    try{document.execCommand('copy')}catch(_){}
-    document.removeEventListener('copy',handler);
-    selection.removeAllRanges();hidden.remove();
   }
-  status.textContent=success?'Copied':'Copy failed';
-}
-copyBtn.addEventListener('click',()=>copy(false));
-copyHardBtn.addEventListener('click',()=>copy(true));
-document.getElementById('clear').addEventListener('click',()=>{source.value='';sync();source.focus()});
-sync();
+
+  function markdownLink(text, index) {
+    const label = /^\[((?:\\[^\n]|[^\\[\]\n])+)\]\(/.exec(text.slice(index));
+    if (!label) return null;
+    const start = index + label[0].length;
+    const angled = /^<([^\s<>]+)>\)/.exec(text.slice(start));
+    if (angled) return { label: label[1], href: angled[1], end: start + angled[0].length };
+
+    let depth = 0;
+    for (let end = start; end < text.length && !/\s/.test(text[end]); end++) {
+      if (text[end] === '\\' && /[()\\]/.test(text[end + 1] || '')) {
+        end++;
+      } else if (text[end] === '(') {
+        depth++;
+      } else if (text[end] === ')') {
+        if (!depth) {
+          const href = text.slice(start, end).replace(/\\([()\\])/g, '$1');
+          return { label: label[1], href, end: end + 1 };
+        }
+        depth--;
+      }
+    }
+    return null;
+  }
+
+  function trimUrlPunctuation(value) {
+    const openers = { ')': '(', ']': '[', '}': '{' };
+    const count = char => value.split(char).length - 1;
+    value = value.replace(/[.,;:!?]+$/, '');
+    let closing = value.at(-1);
+    while (openers[closing] && count(closing) > count(openers[closing])) {
+      value = value.slice(0, -1).replace(/[.,;:!?]+$/, '');
+      closing = value.at(-1);
+    }
+    return value;
+  }
+
+  function bareUrl(text, index, delimiters) {
+    const match = /^https?:\/\/[^\s<>"']+/i.exec(text.slice(index));
+    if (!match) return null;
+    let value = trimUrlPunctuation(match[0]);
+    for (const delimiter of delimiters) {
+      if (!value.endsWith(delimiter)) break;
+      value = value.slice(0, -delimiter.length);
+    }
+    value = trimUrlPunctuation(value);
+    const href = safeHref(value.replace(/\\([\\*_[\]])/g, '$1'));
+    return href ? { href, end: index + value.length } : null;
+  }
+
+  function parseInline(text, allowLinks = true) {
+    const runs = [];
+    const stack = [{ children: runs }];
+    const current = () => stack[stack.length - 1];
+    const addText = value => {
+      if (value) current().children.push({ type: 'text', value });
+    };
+    const open = (type, marker, delimiter = marker) => stack.push({ type, marker, delimiter, children: [] });
+    const close = () => {
+      const { type, children } = stack.pop();
+      current().children.push({ type, children });
+    };
+
+    let position = 0;
+    for (const match of text.matchAll(inlineSyntax)) {
+      const index = match.index;
+      if (index < position) continue;
+      addText(text.slice(position, index));
+      const [marker, escaped, closing, tag] = match;
+      position = index + marker.length;
+
+      if (escaped) {
+        addText(escaped);
+      } else if (tag) {
+        const type = /^(?:b|strong)$/i.test(tag) ? 'bold' : 'italic';
+        if (!closing) open(type, marker, type);
+        else if (current().delimiter === type) close();
+        else addText(marker);
+      } else if (marker[0] === '*' || marker[0] === '_') {
+        const before = text[index - 1] || '';
+        const after = text[position] || '';
+        const insideWord = marker === '_' && /[\p{L}\p{N}]/u.test(before) && /[\p{L}\p{N}]/u.test(after);
+        const canClose = before && !insideWord && (marker.length === 2 || !/\s/.test(before));
+        const canOpen = after && !insideWord && (marker.length === 2 || !/\s/.test(after));
+        let remaining = marker;
+        while (canClose && current().marker && remaining.startsWith(current().delimiter)) {
+          remaining = remaining.slice(current().delimiter.length);
+          close();
+        }
+        if (canOpen && remaining.length <= 3) {
+          if (remaining.length >= 2) {
+            open('bold', remaining.slice(0, 2));
+            remaining = remaining.slice(2);
+          }
+          if (remaining) open('italic', remaining);
+        } else {
+          addText(remaining);
+        }
+      } else {
+        let link = null;
+        if (allowLinks && marker === '[') {
+          link = markdownLink(text, index);
+        } else if (allowLinks && !/[\w@]/.test(text[index - 1] || '') && marker !== '[') {
+          const delimiters = stack.slice(1).reverse().filter(frame => frame.marker === frame.delimiter);
+          link = bareUrl(text, index, delimiters.map(frame => frame.delimiter));
+        }
+        if (link) {
+          const children = link.label === undefined
+            ? [{ type: 'text', value: link.href }]
+            : parseInline(link.label, false);
+          const href = safeHref(link.href);
+          if (href) current().children.push({ type: 'link', href, children });
+          else current().children.push(...children);
+          position = link.end;
+        } else {
+          addText(marker);
+        }
+      }
+    }
+    addText(text.slice(position));
+
+    while (stack.length > 1) {
+      const frame = current();
+      if (frame.marker.startsWith('<')) {
+        close();
+      } else {
+        stack.pop();
+        addText(frame.marker);
+        current().children.push(...frame.children);
+      }
+    }
+    return runs;
+  }
+
+  function listMarker(line) {
+    const match = /^( *)(?:([-+*•])|(\d{1,9})[.)])[ \t]+(\S.*)$/.exec(line);
+    if (!match) return null;
+    return {
+      indent: match[1].length,
+      ordered: match[3] !== undefined,
+      start: Number(match[3]),
+      text: match[4],
+      contentIndent: line.length - match[4].length
+    };
+  }
+
+  function headingMarker(line) {
+    return /^ {0,3}(#{1,6})[ \t]+(\S.*?)\s*$/.exec(line);
+  }
+
+  function parseBlocks(lines) {
+    const result = [];
+    let row = 0;
+    while (row < lines.length) {
+      const line = lines[row];
+      if (!line.trim()) {
+        row++;
+        continue;
+      }
+
+      const first = listMarker(line);
+      if (first) {
+        const items = [];
+        while (row < lines.length) {
+          const marker = listMarker(lines[row]);
+          if (!marker || marker.indent !== first.indent || marker.ordered !== first.ordered) break;
+          const itemLines = [marker.text];
+          row++;
+          // Content indented under this marker belongs to the same item, including sublists.
+          while (row < lines.length) {
+            const indent = lines[row].search(/\S/);
+            if (indent >= 0 && indent <= marker.indent) break;
+            itemLines.push(indent < 0 ? '' : lines[row].slice(Math.min(indent, marker.contentIndent)));
+            row++;
+          }
+          items.push(parseBlocks(itemLines));
+        }
+        result.push({ type: 'list', ordered: first.ordered, start: first.start, items });
+        continue;
+      }
+
+      const heading = headingMarker(line);
+      if (heading) {
+        result.push({
+          type: 'heading',
+          level: heading[1].length,
+          runs: parseInline(heading[2].replace(/[ \t]+#+$/, ''))
+        });
+        row++;
+        continue;
+      }
+
+      const paragraph = [line];
+      row++;
+      while (row < lines.length && lines[row].trim() && !listMarker(lines[row]) && !headingMarker(lines[row])) {
+        paragraph.push(lines[row]);
+        row++;
+      }
+      result.push({ type: 'paragraph', runs: parseInline(paragraph.join('\n').trim()) });
+    }
+    return result;
+  }
+
+  function htmlToMarkdown(input) {
+    // Clipboard markup stays in an inert template. Only the converted text reaches the input.
+    const template = document.createElement('template');
+    template.innerHTML = input;
+    let hasFormatting = false;
+
+    const asParagraph = text => '\n\n' + text.trim() + '\n\n';
+
+    function walk(node, bold = false, italic = false) {
+      if (node.nodeType === 3) {
+        const text = node.nodeValue.replace(/\s+/g, ' ').replace(/[\\*_[\]<>]/g, '\\$&');
+        if (!(bold || italic) || !text.trim()) return text;
+        hasFormatting = true;
+        const start = (bold ? '**' : '') + (italic ? '<i>' : '');
+        const end = (italic ? '</i>' : '') + (bold ? '**' : '');
+        return text.replace(/\S(?:.*\S)?/, content => start + content + end);
+      }
+      if (node.nodeType !== 1 || ignoredHtml.has(node.localName)) return '';
+      const tag = node.localName;
+      if (tag === 'br') return '\n';
+      const style = node.style;
+      bold ||= /^(b|strong)$/.test(tag) || /^(bold|bolder|[6-9]00)$/.test(style?.fontWeight);
+      italic ||= /^(i|em)$/.test(tag) || /^(italic|oblique)$/.test(style?.fontStyle);
+      const children = () => Array.from(node.childNodes, child => walk(child, bold, italic)).join('');
+
+      if (tag === 'ul' || tag === 'ol') {
+        const ordered = tag === 'ol';
+        const start = ordered ? node.start : 1;
+        const items = Array.from(node.children).filter(child => child.localName === 'li').map((item, index) => {
+          const marker = ordered ? (start + index) + '. ' : '- ';
+          const text = walk(item, bold, italic).trim().replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+          const [first, ...rest] = text.split('\n');
+          return [marker + first, ...rest.map(line => line ? ' '.repeat(marker.length) + line : '')].join('\n');
+        });
+        if (!items.length) return '';
+        hasFormatting = true;
+        return asParagraph(items.join('\n'));
+      }
+
+      const text = children();
+      if (tag === 'a') {
+        const href = safeHref((node.getAttribute('href') || '').trim());
+        if (href && text.trim()) {
+          const label = text.trim().replace(/\n+/g, ' ');
+          hasFormatting = true;
+          return text.replace(text.trim(), '[' + label + '](<' + href.replace(/[<>]/g, char => encodeURIComponent(char)) + '>)');
+        }
+      }
+
+      if (/^h[1-6]$/.test(tag) && text.trim()) {
+        hasFormatting = true;
+        return asParagraph('#'.repeat(Number(tag[1])) + ' ' + text.trim().replace(/\n+/g, ' '));
+      }
+      return htmlBlocks.has(tag) ? asParagraph(text) : text;
+    }
+
+    const text = Array.from(template.content.childNodes, node => walk(node)).join('');
+    const markdown = text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    return { markdown, hasFormatting };
+  }
+
+  function renderInline(runs, format) {
+    return runs.map(run => {
+      if (run.type === 'text') return format === 'plain' ? run.value : escapeHtml(run.value);
+      const label = renderInline(run.children, format);
+      if (run.type === 'link') {
+        const literal = renderInline(run.children, 'plain');
+        const suffix = literal === run.href ? '' : ' (' + run.href + ')';
+        if (format === 'plain') return label + suffix;
+        const anchor = '<a href="' + escapeHtml(run.href) + '">' + label + '</a>';
+        return anchor + (format === 'hard' ? escapeHtml(suffix) : '');
+      }
+      if (format === 'plain') return label;
+      const tag = run.type === 'bold' ? 'b' : 'i';
+      return '<' + tag + '>' + label + '</' + tag + '>';
+    }).join('');
+  }
+
+  function renderBlocks(items, forPreview = false, inListItem = false) {
+    return items.map((block, index) => {
+      if (block.type === 'list') {
+        const tag = block.ordered ? 'ol' : 'ul';
+        const start = block.ordered && block.start !== 1 ? ' start="' + block.start + '"' : '';
+        const entries = block.items.map(item => '<li>' + renderBlocks(item, forPreview, true) + '</li>');
+        return '<' + tag + start + '>' + entries.join('') + '</' + tag + '>';
+      }
+
+      const text = renderInline(block.runs, 'rich').replace(/\n/g, '<br>');
+      if (block.type === 'heading') {
+        if (forPreview) return '<h' + block.level + '>' + text + '</h' + block.level + '>';
+        return '<p><b>' + text + '</b></p>';
+      }
+      return inListItem && index === 0 ? text : '<p>' + text + '</p>';
+    }).join('');
+  }
+
+  function renderLines(block, format) {
+    if (block.type === 'list') {
+      return block.items.flatMap((item, index) => {
+        const marker = block.ordered ? (block.start + index) + '. ' : '• ';
+        const indent = (format === 'plain' ? ' ' : '&nbsp;').repeat(marker.length);
+        const lines = item.flatMap((child, childIndex) => {
+          const rows = renderLines(child, format);
+          return childIndex > 0 && child.type === 'paragraph' ? ['', ...rows] : rows;
+        });
+        const first = item[0]?.type === 'list' ? '' : lines.shift();
+        return [marker + first, ...lines.map(line => line ? indent + line : '')];
+      });
+    }
+    const text = renderInline(block.runs, format);
+    return (block.type === 'heading' && format === 'hard' ? '<b>' + text + '</b>' : text).split('\n');
+  }
+
+  function sync() {
+    const lines = source.value.replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ').split('\n');
+    blocks = parseBlocks(lines.map(line => line.trimEnd().replace(/^[ \t]+/, indent => indent.replace(/\t/g, '    '))));
+    preview.innerHTML = renderBlocks(blocks, true);
+    copyBtn.disabled = copyHardBtn.disabled = blocks.length === 0;
+    status.textContent = '';
+  }
+
+  source.addEventListener('input', sync);
+  source.addEventListener('paste', event => {
+    const clipboard = event.clipboardData;
+    const html = clipboard?.getData('text/html');
+    if (!html) return;
+    const { markdown, hasFormatting } = htmlToMarkdown(html);
+    if (!markdown || (!hasFormatting && clipboard.getData('text/plain').trim())) return;
+    event.preventDefault();
+    source.setRangeText(markdown, source.selectionStart, source.selectionEnd, 'end');
+    sync();
+  });
+
+  function copyLegacy(html, plain) {
+    const hidden = document.createElement('div');
+    hidden.setAttribute('contenteditable', 'true');
+    hidden.style.cssText = 'position:fixed;left:-99999px;top:0;width:1px;';
+    hidden.innerHTML = html;
+    document.body.appendChild(hidden);
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(hidden);
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    let success = false;
+    const handler = event => {
+      if (!event.clipboardData) return;
+      event.clipboardData.setData('text/html', html);
+      event.clipboardData.setData('text/plain', plain);
+      event.preventDefault();
+      success = true;
+    };
+    document.addEventListener('copy', handler);
+    try {
+      document.execCommand('copy');
+    } catch {
+      // Some browser contexts disallow legacy clipboard access.
+    } finally {
+      document.removeEventListener('copy', handler);
+      selection.removeAllRanges();
+      hidden.remove();
+    }
+    return success;
+  }
+
+  async function copy(hard) {
+    if (!blocks.length) return;
+    const plain = blocks.map(block => renderLines(block, 'plain').join('\n')).join('\n\n');
+    // The hard-break spacer preserves blank lines in editors that discard margins.
+    const content = hard
+      ? blocks.map(block => renderLines(block, 'hard').join('<br>')).join('<br><span>&nbsp;</span><br>')
+      : renderBlocks(blocks);
+    const html = '<div>' + content + '</div>';
+
+    try {
+      if (navigator.clipboard && window.ClipboardItem) {
+        await navigator.clipboard.write([new ClipboardItem({
+          'text/html': new Blob([html], { type: 'text/html' }),
+          'text/plain': new Blob([plain], { type: 'text/plain' })
+        })]);
+        status.textContent = 'Copied';
+        return;
+      }
+    } catch {
+      // Fall back to the legacy copy event, including in local file contexts.
+    }
+    status.textContent = copyLegacy(html, plain) ? 'Copied' : 'Copy failed';
+  }
+
+  copyBtn.addEventListener('click', () => copy(false));
+  copyHardBtn.addEventListener('click', () => copy(true));
+  document.getElementById('clear').addEventListener('click', () => {
+    source.value = '';
+    sync();
+    source.focus();
+  });
+  sync();
 })();
 </script>
 </body>
