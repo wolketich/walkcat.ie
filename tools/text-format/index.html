@@ -351,11 +351,8 @@ textarea:focus-visible{outline:none}
       if (run.type === 'text') return format === 'plain' ? run.value : escapeHtml(run.value);
       const label = renderInline(run.children, format);
       if (run.type === 'link') {
-        const literal = renderInline(run.children, 'plain');
-        const suffix = literal === run.href ? '' : ' (' + run.href + ')';
-        if (format === 'plain') return label + suffix;
-        const anchor = '<a href="' + escapeHtml(run.href) + '">' + label + '</a>';
-        return anchor + (format === 'hard' ? escapeHtml(suffix) : '');
+        if (format === 'plain') return label === run.href ? label : label + ' (' + run.href + ')';
+        return '<a href="' + escapeHtml(run.href) + '">' + label + '</a>';
       }
       if (format === 'plain') return label;
       const tag = run.type === 'bold' ? 'b' : 'i';
