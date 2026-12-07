@@ -59,9 +59,169 @@ function plural(n,s){return n+' '+s+(n===1?'':'s');}
 function setBusy(v){busy=v;updateControls();}
 function updateControls(){const count=pages.length,sel=selected.size; $('fileCount').textContent=plural(files.length,'file');$('pageCount').textContent=plural(count,'page');$('selectedCount').textContent=sel+' selected';$('download').disabled=busy||!count;$('editText').disabled=busy||sel!==1;$('clear').disabled=busy||!files.length;$('file').disabled=busy;$('selectAll').disabled=busy||!count||sel===count;$('deselect').disabled=busy||!sel;$('move').disabled=busy||!sel;$('remove').disabled=busy||!sel;$('position').disabled=busy||!sel;$('position').max=Math.max(1,count-sel+1);for(const n of document.querySelectorAll('.file button,.file input,.page button,.page input'))n.disabled=busy;}
 function loadLibraries(){if(loadPromise)return loadPromise;loadPromise=Promise.all([new Promise((res,rej)=>{if(window.PDFLib)return res(window.PDFLib);const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js';s.onload=()=>res(window.PDFLib);s.onerror=()=>{s.remove();rej(Error('Could not load the PDF editor libraries.'));};document.head.append(s);}),import('https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs')]).then(([l,p])=>{lib=l;pdfjs=p;pdfjs.GlobalWorkerOptions.workerSrc='https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs';}).catch(e=>{loadPromise=null;throw e;});return loadPromise;}
-const sourceOf=p=>files.find(f=>f.id===p.fileId);const bytesOf=f=>f.removeCosts?f.cleaned:f.original;
+const sourceOf=p=>files.find(f=>f.id===p.fileId);const bytesOf=f=>f.removeCosts?f.cleaned:f.base;
+
+// RGB samples from the Camden Direct artwork, reduced to a 24 × 4 grid.
+// Comparing pixels allows the same logo to be re-encoded or resized by the PDF exporter.
+const camdenLogoSample=atob('goKCXV1d1tbW////////////////////////j4+P////////////////zeSbwt6E4/DG5/LP////////////////////5/LPg4OD9/f3q6urVFRUioqKZWVlb29vkpKSZWVlZmZmenp6jY2NZWVlfn5+0eai/v/+v9x+yeKTzuScyOGQ2uu0yeKSzOOYtddqg4OD+Pj4r6+vb29vVFRUxcXFm5ubY2NjpKSkfHx8Tk5OgICAhISEhYWF0eai+PvwutpzwN2A3e27zeSawN2A6/TX6fPT1eiqgYGBXl5efX19aWlpYWFhy8vLpKSkhYWFXl5eb29vbGxsfn5+j4+Pj4+PvNt4w9+H1emrzOOY6/TXwt6F1umswt6F2eqyx+CN');
+
+async function matchesCamdenLogo(image){
+ if(!image)return false;
+ let bitmap=image.bitmap;
+ if(!bitmap){
+  if(!image.data)return false;
+  const {width,height,kind,data}=image;
+  let rgba;
+  if(kind===pdfjs.ImageKind.RGBA_32BPP){
+   rgba=new Uint8ClampedArray(data);
+  }else if(kind===pdfjs.ImageKind.RGB_24BPP){
+   rgba=new Uint8ClampedArray(width*height*4);
+   for(let src=0,dest=0;src<data.length;src+=3,dest+=4){
+    rgba[dest]=data[src];rgba[dest+1]=data[src+1];rgba[dest+2]=data[src+2];rgba[dest+3]=255;
+   }
+  }else return false;
+  bitmap=await createImageBitmap(new ImageData(rgba,width,height));
+ }
+ try{
+  const canvas=document.createElement('canvas');
+  const columns=24,rows=4,cell=8;
+  canvas.width=columns*cell;canvas.height=rows*cell;
+  const ctx=canvas.getContext('2d');
+  ctx.fillStyle='#fff';
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.imageSmoothingQuality='high';
+  ctx.drawImage(bitmap,0,0,canvas.width,canvas.height);
+  const pixels=ctx.getImageData(0,0,canvas.width,canvas.height).data;
+  const totals=new Uint32Array(camdenLogoSample.length);
+  for(let y=0;y<canvas.height;y++){
+   for(let x=0;x<canvas.width;x++){
+    const pixel=(y*canvas.width+x)*4;
+    const sample=(Math.floor(y/cell)*columns+Math.floor(x/cell))*3;
+    totals[sample]+=pixels[pixel];
+    totals[sample+1]+=pixels[pixel+1];
+    totals[sample+2]+=pixels[pixel+2];
+   }
+  }
+  const difference=totals.reduce((sum,value,i)=>sum+Math.abs(value/(cell*cell)-camdenLogoSample.charCodeAt(i)),0);
+  return difference/camdenLogoSample.length<=12;
+ }finally{
+  if(!image.bitmap)bitmap.close();
+ }
+}
+
+async function findCamdenLogos(doc,preview){
+ const candidates=new Map(),sizes=new Set(),logos=[];
+ const name=lib.PDFName.of;
+ for(const [ref,object] of doc.context.enumerateIndirectObjects()){
+  if(!(object instanceof lib.PDFRawStream)||object.dict.lookup(name('Subtype'))!==name('Image'))continue;
+  const w=object.dict.lookup(name('Width'))?.asNumber?.();
+  const h=object.dict.lookup(name('Height'))?.asNumber?.();
+  if(w<120||h<18||!(w/h>=5.5&&w/h<=11))continue;
+  const id=ref.objectNumber+'R'+(ref.generationNumber||'');
+  candidates.set(id,ref);
+  sizes.add(w+'x'+h);
+ }
+ if(!candidates.size)return logos;
+
+ const {OPS,Util,AnnotationMode}=pdfjs;
+ for(let i=1;i<=preview.numPages&&candidates.size;i++){
+  const page=await preview.getPage(i);
+  const {fnArray,argsArray}=await page.getOperatorList({annotationMode:AnnotationMode.DISABLE});
+  const stack=[];
+  let matrix=[1,0,0,1,0,0];
+  for(const [index,op] of fnArray.entries()){
+   const args=argsArray[index];
+   if(op===OPS.save||op===OPS.paintFormXObjectBegin){
+    stack.push(matrix);
+    if(op===OPS.paintFormXObjectBegin&&args[0])matrix=Util.transform(matrix,args[0]);
+   }else if(op===OPS.restore||op===OPS.paintFormXObjectEnd){
+    matrix=stack.pop()||matrix;
+   }else if(op===OPS.transform){
+    matrix=Util.transform(matrix,args);
+   }else if(op===OPS.paintImageXObject&&sizes.has(args[1]+'x'+args[2])){
+    const [id]=args;
+    const pool=id.startsWith('g_')?page.commonObjs:page.objs;
+    const image=await new Promise(resolve=>pool.get(id,resolve));
+    const ref=candidates.get(image?.ref);
+    if(!ref)continue;
+    const aspect=Math.hypot(matrix[0],matrix[1])/Math.hypot(matrix[2],matrix[3]);
+    if(!Number.isFinite(aspect)||aspect<=0)continue;
+    candidates.delete(image.ref);
+    if(await matchesCamdenLogo(image))logos.push({ref,aspect});
+   }
+   if(!candidates.size)break;
+  }
+ }
+ return logos;
+}
+
+async function expertLogoPng(){
+ const logo=document.querySelector('.brand img');
+ await logo.decode();
+ const canvas=document.createElement('canvas');
+ canvas.width=1200;
+ canvas.height=Math.round(canvas.width*logo.naturalHeight/logo.naturalWidth);
+ canvas.getContext('2d').drawImage(logo,0,0,canvas.width,canvas.height);
+ const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+ if(!png)throw Error('Could not render the Expert Windows logo.');
+ return new Uint8Array(await png.arrayBuffer());
+}
+
+async function applyCamdenLogos(doc,logos,png){
+ const image=await doc.embedPng(png);
+ const name=lib.PDFName.of;
+ const imageName=name('ExpertWindowsLogo');
+ for(const {ref,aspect} of logos){
+  // XObjects paint in a unit square. Fit the SVG to the displayed box before
+  // the existing image transform so its proportions and left alignment are preserved.
+  const relativeAspect=image.width/image.height/aspect;
+  const w=Math.min(1,relativeAspect);
+  const h=Math.min(1,1/relativeAspect);
+  const form=doc.context.formXObject([
+   lib.concatTransformationMatrix(w,0,0,h,0,(1-h)/2),
+   lib.drawObject(imageName),
+  ],{BBox:doc.context.obj([0,0,1,1]),Resources:doc.context.obj({XObject:{ExpertWindowsLogo:image.ref}})});
+  doc.context.assign(ref,form);
+ }
+ for(const [,object] of doc.context.enumerateIndirectObjects()){
+  if(!(object instanceof lib.PDFDict)||object.lookup(name('S'))!==name('Figure'))continue;
+  const alt=object.lookup(name('Alt'))?.decodeText?.();
+  if(alt&&/^camden(?:\s*direct)?$/i.test(alt.trim())){
+   object.set(name('Alt'),lib.PDFString.of('Expert Windows logo'));
+  }
+ }
+ return doc.save();
+}
+
+async function prepareSource(original){
+ const doc=await lib.PDFDocument.load(original,{updateMetadata:false});
+ let cleaned=null,cleanError='';
+ try{cleaned=await transform(original);}catch(e){cleanError=e.message;}
+
+ let previewDoc=await pdfjs.getDocument({data:original.slice(),isEvalSupported:false}).promise;
+ let base=original;
+ try{
+  const logos=await findCamdenLogos(doc,previewDoc);
+  if(logos.length){
+   const png=await expertLogoPng();
+   base=await applyCamdenLogos(doc,logos,png);
+   if(cleaned){
+    const cleanDoc=await lib.PDFDocument.load(cleaned,{updateMetadata:false});
+    cleaned=await applyCamdenLogos(cleanDoc,logos,png);
+   }
+   const brandedPreview=await pdfjs.getDocument({data:base.slice(),isEvalSupported:false}).promise;
+   await previewDoc.destroy();
+   previewDoc=brandedPreview;
+  }
+  return {base,cleaned,cleanError,previewDoc,count:doc.getPageCount(),camdenBranded:logos.length>0};
+ }catch(e){
+  await previewDoc.destroy();
+  throw e;
+ }
+}
+
 function makePage(f,index){return {id:nextId++,fileId:f.id,index,texts:[]};}
-function renderFiles(){const wrap=$('files');wrap.replaceChildren();for(const f of files){const card=el('div','file');const head=el('div','filehead');const dot=el('span','filedot');dot.style.background=f.color;head.append(dot,el('div','filename',f.name));const x=btn('×',()=>removeFile(f.id),'Remove file and its pages');x.className='x';head.append(x);card.append(head,el('div','filemeta',plural(f.count,'page')));if(f.cleaned){const label=el('label','check');const cb=el('input');cb.type='checkbox';cb.checked=f.removeCosts;cb.onchange=()=>{if(pages.some(p=>p.fileId===f.id&&p.index===0&&p.texts.some(t=>t.original))){cb.checked=f.removeCosts;msg('Undo existing-text edits on page 1 before changing Remove Costs.','error');return;}f.removeCosts=cb.checked;renderPages();};label.append(cb,document.createTextNode('Remove Costs'));card.append(label);}else{const label=el('div','filemeta','Costs panel not detected');label.title=f.cleanError||'';card.append(label);}const row=el('div','file-buttons');row.append(btn('Select pages',()=>{selected=new Set(pages.filter(p=>p.fileId===f.id).map(p=>p.id));syncSelection();}),btn('Add all pages',()=>{pages.push(...Array.from({length:f.count},(_,i)=>makePage(f,i)));renderPages();}));card.append(row);wrap.append(card);}updateControls();}
+function renderFiles(){const wrap=$('files');wrap.replaceChildren();for(const f of files){const card=el('div','file');const head=el('div','filehead');const dot=el('span','filedot');dot.style.background=f.color;head.append(dot,el('div','filename',f.name));const x=btn('×',()=>removeFile(f.id),'Remove file and its pages');x.className='x';head.append(x);card.append(head,el('div','filemeta',plural(f.count,'page')+(f.camdenBranded?' · Expert Windows logo applied':'')));if(f.cleaned){const label=el('label','check');const cb=el('input');cb.type='checkbox';cb.checked=f.removeCosts;cb.onchange=()=>{if(pages.some(p=>p.fileId===f.id&&p.index===0&&p.texts.some(t=>t.original))){cb.checked=f.removeCosts;msg('Undo existing-text edits on page 1 before changing Remove Costs.','error');return;}f.removeCosts=cb.checked;renderPages();};label.append(cb,document.createTextNode('Remove Costs'));card.append(label);}else{const label=el('div','filemeta','Costs panel not detected');label.title=f.cleanError||'';card.append(label);}const row=el('div','file-buttons');row.append(btn('Select pages',()=>{selected=new Set(pages.filter(p=>p.fileId===f.id).map(p=>p.id));syncSelection();}),btn('Add all pages',()=>{pages.push(...Array.from({length:f.count},(_,i)=>makePage(f,i)));renderPages();}));card.append(row);wrap.append(card);}updateControls();}
 function syncSelection(){for(const n of $('grid').querySelectorAll('.page')){const is=selected.has(+n.dataset.id);n.classList.toggle('selected',is);n.setAttribute('aria-selected',String(is));n.querySelector('input').checked=is;}updateControls();}
 function selectPage(id,evt,checkbox=false){if(busy)return;const i=pages.findIndex(p=>p.id===id);if(evt.shiftKey&&lastClicked!==null){const j=pages.findIndex(p=>p.id===lastClicked);if(j>=0){if(!evt.metaKey&&!evt.ctrlKey&&!checkbox)selected.clear();for(let k=Math.min(i,j);k<=Math.max(i,j);k++)selected.add(pages[k].id);}}else if(checkbox||evt.ctrlKey||evt.metaKey){if(selected.has(id))selected.delete(id);else selected.add(id);}else{if(selected.size===1&&selected.has(id))selected.clear();else selected=new Set([id]);}lastClicked=id;syncSelection();}
 function clearDrag(){document.querySelectorAll('.before,.after,.dragging,.enddrop.active').forEach(n=>n.classList.remove('before','after','dragging','active'));}
@@ -69,9 +229,88 @@ function moveBefore(boundary,ids){const chosen=new Set(ids);const moving=pages.f
 function renderPages(){const grid=$('grid');grid.replaceChildren();const valid=new Set(pages.map(p=>p.id));selected=new Set([...selected].filter(id=>valid.has(id)));if(!pages.length){const empty=el('div','empty');empty.innerHTML='<svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M7 3h8l5 5v13H7zM14 3v6h6M3 7v14"/></svg>';empty.append(document.createTextNode('Add PDFs to begin'));grid.append(empty);}for(const [i,p] of pages.entries()){const f=sourceOf(p);const n=el('article','page');n.dataset.id=p.id;n.draggable=!busy;n.tabIndex=0;n.setAttribute('aria-label','Page '+(i+1)+', '+f.name+', original page '+(p.index+1));n.setAttribute('aria-selected','false');const sheet=el('div','sheet');const preview=el('span','placeholder','Loading…');sheet.append(preview);const check=el('input','pagecheck');check.type='checkbox';check.draggable=false;check.setAttribute('aria-label','Select page '+(i+1));check.onclick=e=>{e.stopPropagation();selectPage(p.id,e,true);};const x=btn('×',e=>{e.stopPropagation();selected.delete(p.id);pages=pages.filter(q=>q.id!==p.id);renderPages();},'Remove page');x.className='deletepage';x.draggable=false;const edit=btn('Edit text',e=>{e.stopPropagation();openTextEditor(p);},'Edit text on this page');edit.className='editpage';edit.draggable=false;sheet.append(check,x,edit);n.append(sheet);const caption=el('div','caption');const dot=el('span','filedot');dot.style.background=f.color;dot.style.marginTop='0';caption.append(dot,el('span','pagenum','Page '+(i+1)),el('span','source',f.name.replace(/\.pdf$/i,'')));n.append(caption,el('div','source-line','Original page '+(p.index+1)+(f.removeCosts&&p.index===0?' · Costs removed':'')+(p.texts.length?' · '+plural(p.texts.length,'text box') :'')));n.ondblclick=e=>{if(!['BUTTON','INPUT'].includes(e.target.tagName))openTextEditor(p);};n.onclick=e=>selectPage(p.id,e);n.onkeydown=e=>{if(e.target===n&&(e.key===' '||e.key==='Enter')){e.preventDefault();selectPage(p.id,e);}};n.ondragstart=e=>{if(busy||['INPUT','BUTTON'].includes(e.target.tagName)){e.preventDefault();return;}if(!selected.has(p.id))selected=new Set([p.id]);dragged=pages.filter(q=>selected.has(q.id)).map(q=>q.id);syncSelection();e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',dragged.join(','));requestAnimationFrame(()=>{for(const node of grid.querySelectorAll('.page'))if(dragged.includes(+node.dataset.id))node.classList.add('dragging');});};n.ondragover=e=>{if(!dragged.length)return;e.preventDefault();e.stopPropagation();e.dataTransfer.dropEffect='move';document.querySelectorAll('.before,.after,.enddrop.active').forEach(k=>k.classList.remove('before','after','active'));const r=n.getBoundingClientRect();n.classList.add(e.clientX<r.left+r.width/2?'before':'after');};n.ondragleave=e=>{if(!n.contains(e.relatedTarget))n.classList.remove('before','after');};n.ondrop=e=>{if(!dragged.length)return;e.preventDefault();e.stopPropagation();const r=n.getBoundingClientRect();moveBefore(i+(e.clientX>=r.left+r.width/2?1:0),dragged);};n.ondragend=()=>{dragged=[];clearDrag();};grid.append(n);thumbnail(f,p.index).then(url=>previewWithText(url,p)).then(url=>{if(!n.isConnected)return;const img=el('img');img.src=url;img.alt='';img.draggable=false;preview.replaceWith(img);}).catch(()=>{if(n.isConnected)preview.textContent='Preview unavailable';});}if(pages.length){const end=el('div','enddrop','Drop at end');end.ondragover=e=>{if(dragged.length){e.preventDefault();e.stopPropagation();end.classList.add('active');}};end.ondragleave=()=>end.classList.remove('active');end.ondrop=e=>{if(dragged.length){e.preventDefault();e.stopPropagation();moveBefore(pages.length,dragged);}};grid.append(end);}syncSelection();}
 function thumbnail(f,index){const cleaned=f.removeCosts&&index===0;const key=index+':'+cleaned;if(!f.thumbs.has(key)){const job=(async()=>{const doc=cleaned?await(f.cleanDoc||(f.cleanDoc=pdfjs.getDocument({data:f.cleaned.slice(),isEvalSupported:false}).promise)):f.previewDoc;const page=await doc.getPage(index+1);const v=page.getViewport({scale:1});const viewport=page.getViewport({scale:Math.min(310/v.width,420/v.height)});const canvas=document.createElement('canvas');canvas.width=Math.ceil(viewport.width);canvas.height=Math.ceil(viewport.height);await page.render({canvasContext:canvas.getContext('2d'),viewport}).promise;return canvas.toDataURL('image/png');})();f.thumbs.set(key,job);}return f.thumbs.get(key);}
 function removeFile(id){if(busy)return;const f=files.find(f=>f.id===id);files=files.filter(f=>f.id!==id);pages=pages.filter(p=>p.fileId!==id);f.previewDoc.destroy().catch(()=>{});if(f.cleanDoc)f.cleanDoc.then(d=>d.destroy()).catch(()=>{});renderFiles();renderPages();}
-async function addFiles(items){if(busy)return;const list=[...items].filter(f=>/\.pdf$/i.test(f.name)||f.type==='application/pdf');if(!list.length){msg('Select PDF files.','error');return;}setBusy(true);msg('Loading PDFs…');let errors=[];try{await loadLibraries();$('offline').classList.add('hidden');offlineFile=null;for(const file of list){try{const original=new Uint8Array(await file.arrayBuffer());const parsed=await lib.PDFDocument.load(original);const count=parsed.getPageCount();const previewDoc=await pdfjs.getDocument({data:original.slice(),isEvalSupported:false}).promise;let cleaned=null,cleanError='';try{cleaned=await transform(original);}catch(e){cleanError=e.message;}const f={id:nextId++,name:file.name,original,cleaned,cleanError,removeCosts:!!cleaned,count,previewDoc,cleanDoc:null,thumbs:new Map(),color:palette[files.length%palette.length]};files.push(f);pages.push(...Array.from({length:count},(_,i)=>makePage(f,i)));renderFiles();renderPages();}catch(e){errors.push(file.name+': '+e.message);}}msg(errors.join('\n'),errors.length?'error':'');}catch(e){offlineFile=list.length===1?list[0]:null;$('offline').classList.toggle('hidden',!offlineFile);msg('PDF libraries could not be loaded. Connect to the internet and add the files again.'+(offlineFile?' Costs removal is available offline.':''),'error');}finally{setBusy(false);renderPages();$('file').value='';}}
+async function addFiles(items){
+ if(busy)return;
+ const list=[...items].filter(f=>/\.pdf$/i.test(f.name)||f.type==='application/pdf');
+ if(!list.length){msg('Select PDF files.','error');return;}
+ setBusy(true);
+ msg('Loading PDFs…');
+ const errors=[];
+ try{
+  await loadLibraries();
+  $('offline').classList.add('hidden');
+  offlineFile=null;
+  for(const file of list){
+   try{
+    const source=await prepareSource(new Uint8Array(await file.arrayBuffer()));
+    const f={...source,id:nextId++,name:file.name,removeCosts:!!source.cleaned,cleanDoc:null,
+     thumbs:new Map(),color:palette[files.length%palette.length]};
+    files.push(f);
+    pages.push(...Array.from({length:f.count},(_,i)=>makePage(f,i)));
+    renderFiles();
+    renderPages();
+   }catch(e){errors.push(file.name+': '+e.message);}
+  }
+  msg(errors.join('\n'),errors.length?'error':'');
+ }catch(e){
+  offlineFile=list.length===1?list[0]:null;
+  $('offline').classList.toggle('hidden',!offlineFile);
+  msg('PDF libraries could not be loaded. Connect to the internet and add the files again.'+(offlineFile?' Costs removal is available offline.':''),'error');
+ }finally{
+  setBusy(false);
+  renderPages();
+  $('file').value='';
+ }
+}
 function save(bytes,name){const url=URL.createObjectURL(new Blob([bytes],{type:'application/pdf'}));const a=el('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);}
-async function download(){if(busy||!pages.length)return;setBusy(true);msg('Preparing PDF…');try{const used=[...new Set(pages.map(p=>p.fileId))];const f=sourceOf(pages[0]);const originalOrder=used.length===1&&pages.length===f.count&&pages.every((p,i)=>p.index===i);let bytes;const edited=pages.some(p=>p.texts.length);if(originalOrder&&!edited)bytes=bytesOf(f);else if(originalOrder){const out=await lib.PDFDocument.load(bytesOf(f));for(const [i,p] of pages.entries())await stampText(out,out.getPage(i),p);bytes=await out.save();}else{const out=await lib.PDFDocument.create();const docs=new Map();for(const id of used){const src=files.find(f=>f.id===id);docs.set(id,await lib.PDFDocument.load(bytesOf(src)));}for(let i=0;i<pages.length;){const first=pages[i],indices=[];let j=i;while(j<pages.length&&pages[j].fileId===first.fileId)indices.push(pages[j++].index);const copies=await out.copyPages(docs.get(first.fileId),indices);for(let k=0;k<copies.length;k++){const copy=copies[k];out.addPage(copy);await stampText(out,copy,pages[i+k]);}i=j;}bytes=await out.save();}const name=used.length===1?f.name.replace(/\.pdf$/i,originalOrder&&!edited?(f.removeCosts?' - no costs.pdf':' - copy.pdf'):' - edited.pdf'):'Merged.pdf';save(bytes,name);msg('Downloaded '+name,'ok');}catch(e){msg(e.message||'Unable to export PDF.','error');}finally{setBusy(false);}}
+async function download(){
+ if(busy||!pages.length)return;
+ setBusy(true);
+ msg('Preparing PDF…');
+ try{
+  const used=[...new Set(pages.map(p=>p.fileId))];
+  const f=sourceOf(pages[0]);
+  const originalOrder=used.length===1&&pages.length===f.count&&pages.every((p,i)=>p.index===i);
+  const edited=pages.some(p=>p.texts.length);
+  let bytes;
+  if(originalOrder&&!edited){
+   bytes=bytesOf(f);
+  }else if(originalOrder){
+   const out=await lib.PDFDocument.load(bytesOf(f));
+   for(const [i,p] of pages.entries())await stampText(out,out.getPage(i),p);
+   bytes=await out.save();
+  }else{
+   const out=await lib.PDFDocument.create();
+   const docs=new Map();
+   for(const id of used){
+    const src=files.find(f=>f.id===id);
+    docs.set(id,await lib.PDFDocument.load(bytesOf(src)));
+   }
+   for(let i=0;i<pages.length;){
+    const first=pages[i],indices=[];
+    let j=i;
+    while(j<pages.length&&pages[j].fileId===first.fileId)indices.push(pages[j++].index);
+    const copies=await out.copyPages(docs.get(first.fileId),indices);
+    for(let k=0;k<copies.length;k++){
+     const copy=copies[k];
+     out.addPage(copy);
+     await stampText(out,copy,pages[i+k]);
+    }
+    i=j;
+   }
+   bytes=await out.save();
+  }
+  const brand=f.camdenBranded?' - Expert Windows':'';
+  const change=!originalOrder||edited?' - edited':f.removeCosts?' - no costs':brand?'':' - copy';
+  const name=used.length===1?f.name.replace(/\.pdf$/i,brand+change+'.pdf'):'Merged.pdf';
+  save(bytes,name);
+  msg('Downloaded '+name,'ok');
+ }catch(e){
+  msg(e.message||'Unable to export PDF.','error');
+ }finally{
+  setBusy(false);
+ }
+}
 $('offline').onclick=async()=>{if(!offlineFile||busy)return;setBusy(true);try{const b=await transform(new Uint8Array(await offlineFile.arrayBuffer()));save(b,offlineFile.name.replace(/\.pdf$/i,' - no costs.pdf'));msg('Costs removed.','ok');}catch(e){msg(e.message,'error');}finally{setBusy(false);}};
 $('file').onchange=e=>addFiles(e.target.files);const drop=$('drop');drop.ondragover=e=>{if(e.dataTransfer.types.includes('Files')){e.preventDefault();drop.classList.add('active');}};drop.ondragleave=()=>drop.classList.remove('active');drop.ondrop=e=>{e.preventDefault();e.stopPropagation();drop.classList.remove('active');if(e.dataTransfer.files.length)addFiles(e.dataTransfer.files);};document.addEventListener('dragover',e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault();});document.addEventListener('drop',e=>{if(e.dataTransfer.files.length){e.preventDefault();addFiles(e.dataTransfer.files);}});
 $('editText').onclick=()=>{const p=pages.find(p=>selected.has(p.id));if(p)openTextEditor(p);};$('download').onclick=download;$('clear').onclick=()=>{if(busy)return;for(const f of [...files])removeFile(f.id);selected.clear();msg();};$('selectAll').onclick=()=>{selected=new Set(pages.map(p=>p.id));syncSelection();};$('deselect').onclick=()=>{selected.clear();syncSelection();};$('remove').onclick=()=>{pages=pages.filter(p=>!selected.has(p.id));selected.clear();renderPages();};$('move').onclick=()=>{const moving=pages.filter(p=>selected.has(p.id));const rest=pages.filter(p=>!selected.has(p.id));const pos=Number($('position').value);if(!Number.isInteger(pos)||pos<1||pos>rest.length+1){msg('Enter a page position from 1 to '+(rest.length+1)+'.','error');return;}rest.splice(pos-1,0,...moving);pages=rest;renderPages();msg();};
